@@ -383,12 +383,141 @@ static VkResult vk_create_surface()
 
 	return VK_SUCCESS;
 }
+
+// Drawing on the GPU that drives the display the window is on. On Windows a window drawn on one GPU and shown on a display of another
+// (a display of the integrated GPU with the drawing on the discrete one) is copied from one to the other, and with the copy (blt) model
+// Vulkan presents windows in, the compositor showed parts of the window at different frames: a tear along the edge of an area that
+// changed underneath, such as a video playing in another window. 0 picks the discrete GPU first wherever the window is
+static int vk_prefer_display_gpu = 1;
+
+void vk_set_prefer_display_gpu(int on)
+{
+	vk_prefer_display_gpu = on;
+}
+
+#ifdef _WIN32
+#include <dxgi.h>
+
+static HMONITOR vk_device_monitor;	// the monitor the window was on when the device was chosen, or when that was last checked
+
+static HMONITOR vk_window_monitor()
+{
+	// The monitor that has most of the window
+	HWND hwnd = fb->window ? sdl_get_window_hwnd(fb->window) : NULL;
+	return hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+}
+
+static int vk_monitor_gpu_ids(HMONITOR monitor, uint32_t *vendor_id, uint32_t *device_id)
+{
+	static HRESULT (WINAPI *create_factory)(REFIID, void **) = NULL;
+	static int dxgi_unavailable = 0;
+	static const GUID iid_factory1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };	// IDXGIFactory1
+	int found = 0;
+
+	// DXGI is loaded when first needed, so that nothing is linked for it
+	if (create_factory == NULL && !dxgi_unavailable)
+	{
+		HMODULE dxgi = LoadLibraryA("dxgi.dll");
+		create_factory = dxgi ? (HRESULT (WINAPI *)(REFIID, void **)) (void (*)(void)) GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
+		dxgi_unavailable = create_factory == NULL;
+	}
+	if (create_factory == NULL || monitor == NULL)
+		return 0;
+
+	// The PCI vendor and device of the adapter one of whose outputs is that monitor, which Vulkan reports the same way
+	IDXGIFactory1 *factory = NULL;
+	if (FAILED(create_factory(&iid_factory1, (void **) &factory)) || factory == NULL)
+		return 0;
+	IDXGIAdapter1 *adapter;
+	for (UINT ia=0; !found && factory->lpVtbl->EnumAdapters1(factory, ia, &adapter) == S_OK; ia++)
+	{
+		IDXGIOutput *output;
+		for (UINT io=0; !found && adapter->lpVtbl->EnumOutputs(adapter, io, &output) == S_OK; io++)
+		{
+			DXGI_OUTPUT_DESC output_desc;
+			DXGI_ADAPTER_DESC1 adapter_desc;
+			if (SUCCEEDED(output->lpVtbl->GetDesc(output, &output_desc)) && output_desc.Monitor == monitor &&
+				SUCCEEDED(adapter->lpVtbl->GetDesc1(adapter, &adapter_desc)))
+			{
+				*vendor_id = adapter_desc.VendorId;
+				*device_id = adapter_desc.DeviceId;
+				found = 1;
+			}
+			output->lpVtbl->Release(output);
+		}
+		adapter->lpVtbl->Release(adapter);
+	}
+	factory->lpVtbl->Release(factory);
+	return found;
+}
+
+static int vk_has_display_gpu(uint32_t vendor_id, uint32_t device_id)
+{
+	uint32_t device_count=0;
+	VkPhysicalDevice *devices;
+	int found=0;
+
+	// Whether Vulkan has that GPU, able to present to the window
+	if (vkEnumeratePhysicalDevices(fb->vk.instance, &device_count, NULL) != VK_SUCCESS || device_count==0)
+		return 0;
+	devices = calloc(device_count, sizeof(*devices));
+	if (devices && vkEnumeratePhysicalDevices(fb->vk.instance, &device_count, devices) == VK_SUCCESS)
+		for (uint32_t i=0; i < device_count && !found; i++)
+		{
+			uint32_t queue_family, timestamp_valid_bits;
+			VkPhysicalDeviceProperties properties;
+			vkGetPhysicalDeviceProperties(devices[i], &properties);
+			found = properties.vendorID == vendor_id && properties.deviceID == device_id &&
+				vk_has_extension(devices[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) && vk_find_device_queue(devices[i], &queue_family, &timestamp_valid_bits);
+		}
+	free(devices);
+	return found;
+}
+#endif
+
+int vk_display_gpu_changed()
+{
+	#ifdef _WIN32
+	uint32_t vendor_id, device_id;
+	VkPhysicalDeviceProperties properties;
+
+	// Checked every frame, which costs little until the window is on another monitor than when last checked
+	if (!vk_prefer_display_gpu || !fb->vk.initialised)
+		return 0;
+	HMONITOR monitor = vk_window_monitor();
+	if (monitor == NULL || monitor == vk_device_monitor)
+		return 0;
+	vk_device_monitor = monitor;
+
+	// The window's display's GPU isn't the one drawing, and Vulkan has it
+	if (!vk_monitor_gpu_ids(monitor, &vendor_id, &device_id))
+		return 0;
+	vkGetPhysicalDeviceProperties(fb->vk.gpu, &properties);
+	if (properties.vendorID == vendor_id && properties.deviceID == device_id)
+		return 0;
+	return vk_has_display_gpu(vendor_id, device_id);
+	#else
+	return 0;
+	#endif
+}
+
 static VkResult vk_select_device()
 {
 	VkResult ret;
 	uint32_t device_count=0;
 	VkPhysicalDevice *devices;
 	int best_score=-1;
+
+	#ifdef _WIN32
+	// The GPU that drives the display the window is on, when known (see vk_prefer_display_gpu)
+	uint32_t display_vendor=0, display_device=0;
+	int display_known=0;
+	if (vk_prefer_display_gpu)
+	{
+		vk_device_monitor = vk_window_monitor();
+		display_known = vk_monitor_gpu_ids(vk_device_monitor, &display_vendor, &display_device);
+	}
+	#endif
 
 	// Enumerate devices and score only complete compute and presentation candidates
 	ret = vkEnumeratePhysicalDevices(fb->vk.instance, &device_count, NULL);
@@ -407,6 +536,10 @@ static VkResult vk_select_device()
 		vkGetPhysicalDeviceProperties(devices[i], &properties);
 		int score = properties.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1000 : 0;
 		score += (int) properties.limits.maxImageDimension2D;
+		#ifdef _WIN32
+		if (display_known && properties.vendorID==display_vendor && properties.deviceID==display_device)
+			score += 1 << 20;
+		#endif
 		if (score > best_score)
 		{
 			best_score=score;
@@ -420,6 +553,11 @@ static VkResult vk_select_device()
 	free(devices);
 	if (!fb->vk.gpu)
 		return VK_ERROR_FEATURE_NOT_PRESENT;
+
+	// The GPU chosen, reported as there can be several
+	VkPhysicalDeviceProperties chosen_properties;
+	vkGetPhysicalDeviceProperties(fb->vk.gpu, &chosen_properties);
+	fprintf_rl(stdout, "Vulkan GPU: %s\n", chosen_properties.deviceName);
 
 	// Create one ordered queue shared by compute, transfers, and presentation
 	float priority=1.f;
@@ -1666,8 +1804,10 @@ int vk_init()
 		return VK_SUCCESS;
 	}
 
-	// Start from an empty state so partial initialization can share teardown
+	// Start from an empty state so partial initialization can share teardown, keeping the caller's choice of upscaling
+	int upscale_nearest = fb->vk.upscale_nearest;
 	memset(&fb->vk, 0, sizeof(fb->vk));
+	fb->vk.upscale_nearest = upscale_nearest;
 	#ifdef _WIN32
 	// Create a dedicated native presentation target before binding Vulkan WSI
 	ret=vk_create_surface_window();

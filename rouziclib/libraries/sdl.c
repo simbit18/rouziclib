@@ -1631,8 +1631,38 @@ static void sdl_flip_fb_internal(int start_drawq)
 	fb->frame_count++;
 }
 
+#ifdef RL_VULKAN
+static void sdl_graphics_restart_vulkan()
+{
+	int use_frgb = fb->r.use_frgb, upscale_nearest = fb->vk.upscale_nearest;
+
+	// Every Vulkan object goes, then is made again on the GPU that vk_select_device() now picks, the window staying
+	sdl_graphics_deinit_mode(0);
+	vk_deinit();
+	fb->vk.upscale_nearest = upscale_nearest;
+	fb->r.use_frgb = use_frgb;
+	if (!sdl_graphics_init_with_fallback("sdl_flip_fb()"))
+	{
+		fprintf_rl(stderr, "sdl_flip_fb(): graphics couldn't be started again\n");
+		return;
+	}
+	SDL_SetWindowMaximumSize(fb->window, fb->maxdim.x, fb->maxdim.y);
+}
+#endif
+
 void sdl_flip_fb()
 {
+	#ifdef RL_VULKAN
+	// When the window has moved to a display of another GPU, this frame isn't shown and Vulkan starts again on that GPU, so that
+	// the window isn't copied from one GPU to the other (see vk_prefer_display_gpu)
+	if (fb->use_drawq==DRAWQ_MODE_VULKAN && vk_display_gpu_changed())
+	{
+		sdl_flip_fb_internal(0);
+		sdl_graphics_restart_vulkan();
+		return;
+	}
+	#endif
+
 	// Present the completed frame and start work for the following frame
 	sdl_flip_fb_internal(1);
 }

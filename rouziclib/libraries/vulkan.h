@@ -21,6 +21,8 @@ extern void vk_set_desired_present_time(double seconds_from_now);
 extern int vk_layers_available();
 extern int vk_layer_fits(raster_t *r, rect_t rect);
 extern void vk_layer_add(raster_t *r, rect_t rect, int interp, int blended_over, int changed_y0, int changed_y1);
+extern void vk_set_prefer_display_gpu(int on);	// 1 (default): draw on the GPU of the window's display (Windows), 0: the discrete GPU first
+extern int vk_display_gpu_changed();		// the window moved to a display of another GPU that Vulkan has, see sdl_flip_fb()
 
 #define VK_ERR_RET(name, ret) if ((ret) != VK_SUCCESS) { fprintf_rl(stderr, "%s failed (err %d: %s)\n", name, (int) (ret), get_vk_error_string(ret)); return ret; }
 #define VK_ERR_NORET(name, ret) if ((ret) != VK_SUCCESS) { fprintf_rl(stderr, "%s failed (err %d: %s)\n", name, (int) (ret), get_vk_error_string(ret)); return; }
